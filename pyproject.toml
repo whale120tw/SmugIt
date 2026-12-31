@@ -1,0 +1,30 @@
+# setuptools >= 64 is required for native PEP 660 editable installs
+# (`pip install -e .` from pyproject alone, no setup.py needed).
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smugit"
+version = "0.1.0"
+description = "Detect & exploit HTTP desync / HTTP request smuggling (authorized testing only)"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "whale120tw" }]
+keywords = ["http", "request-smuggling", "desync", "security", "pentest", "ctf"]
+dependencies = [
+    "h2>=4.1.0",
+    "hyperframe>=6.0.0",
+    "hpack>=4.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/whale120tw/SmugIt"
+Repository = "https://github.com/whale120tw/SmugIt"
+
+[project.scripts]
+smugit = "smugit.cli:main"
+
+# Explicit package list: robust no matter what directory the build runs from.
+[tool.setuptools]
+packages = ["smugit", "smugit.cve"]

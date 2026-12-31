@@ -1,0 +1,5 @@
+# smugit runtime dependencies
+# Core engine is stdlib-only (socket, ssl, select). HTTP/2 needs the following.
+h2>=4.1.0
+hyperframe>=6.0.0
+hpack>=4.0.0

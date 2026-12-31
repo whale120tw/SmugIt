@@ -1,0 +1,2 @@
+[console_scripts]
+smugit = smugit.cli:main
