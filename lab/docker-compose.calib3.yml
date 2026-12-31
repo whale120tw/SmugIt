@@ -1,0 +1,24 @@
+# Coerce / force-admin lab: pooling CL.TE front + TE back + admin bot.
+name: smugit-calib3
+services:
+  back-coerce:
+    build: ./labback
+    environment:
+      POLICY: te_substr
+      NAME: back-coerce
+      SECRET: "FLAG_COERCE_ad21"
+      ADMIN_COOKIE: "admin=SECRETADMIN"
+    expose: ["9000"]
+  front-coerce:
+    build: ./labpool
+    environment: { FRONT_FRAME: cl, POOL_SIZE: "1", BACKEND_HOST: back-coerce }
+    ports: ["8341:80"]
+    depends_on: [back-coerce]
+  adminbot:
+    build: ./adminbot
+    environment:
+      FRONT_HOST: front-coerce
+      ADMIN_COOKIE: "admin=SECRETADMIN"
+      BOT_PATH: "/"
+      INTERVAL: "0.4"
+    depends_on: [front-coerce]

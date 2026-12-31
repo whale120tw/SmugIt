@@ -73,14 +73,20 @@ def render_text(res: RunResult, *, color: bool = True, verbose: bool = False,
             continue
         base = f.title.split(" [", 1)[0]
         gkey = (f.severity, f.cls, f.cve, base)
-        g = groups.setdefault(gkey, {"count": 0, "muts": [], "f": f})
+        g = groups.setdefault(gkey, {"count": 0, "muts": [], "f": f,
+                                     "exploited": False})
         g["count"] += 1
+        g["exploited"] = g["exploited"] or getattr(f, "exploited", False)
         label = (f.title.split(" [", 1)[1].rstrip("]") if " [" in f.title else None)
         g["muts"].append((label, getattr(f, "mutation_key", None)))
 
     for (sev, cls, cve, base), g in groups.items():
         f = g["f"]
-        badge = _c(f"[{_BADGE.get(sev, '?')}]", sev, color)
+        # A confirmed desync is severity "vuln" for all logic, but is badged [VULN]
+        # only when exploitation was PROVEN (--match/flag or an exploit mode);
+        # otherwise [DESN] - identical to the live line and the summary counts.
+        disp = (("vuln" if g["exploited"] else "desn") if sev == "vuln" else sev)
+        badge = _c(f"[{_BADGE.get(disp, '?')}]", disp, color)
         cve_s = f" {cve}" if cve else ""
         sticky = " (sticky)" if f.needs_sticky else ""
         conf = f" <{f.confidence}>" if f.confidence != "n/a" else ""

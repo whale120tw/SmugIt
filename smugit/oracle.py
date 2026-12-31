@@ -22,6 +22,10 @@ from .techniques import BuildCtx, Probe, _raw
 _TE_BY_KEY = {m.key: m for m in TE_MUTATIONS}
 _ER_CACHE: dict[tuple, str] = {}
 _BASE_CACHE: dict[tuple, tuple] = {}   # (clean, clean2, ctrl, stable) per target+path
+# Per-target memo: does this front merely PIPELINE the smuggle (the victim still
+# gets its OWN clean reply, sometimes late) rather than hide it (a real desync
+# DISPLACES the victim)? Decided once with a patient read; see _pipelines_victim.
+_PIPE_CACHE: dict[tuple, bool] = {}
 
 
 class OracleConfig:
@@ -176,6 +180,58 @@ def _summ(r) -> dict:
             "timed_out": r.timed_out, "elapsed": round(r.elapsed, 3)}
 
 
+def _pipelines_victim(target: Target, ctx: BuildCtx, cfg: OracleConfig,
+                      poison: bytes, clean, base_wait: float) -> bool:
+    """Does the front merely PIPELINE the smuggle (so the benign victim still
+    receives its OWN clean reply, sometimes a little late) rather than hide it (a
+    real hidden desync DISPLACES the victim - its own reply never appears)?
+
+    Used only to disambiguate a strong same-connection FOREIGN/ctrl hit when the
+    fast drain saw only two responses (the racy case): re-send poison + victim on a
+    fresh socket and read PATIENTLY for a late clean victim. Memoised per target
+    (and tried twice) because the late victim is timing-flaky; this is what tells a
+    real desync (e.g. a naive CL-front) apart from an old proxy that honours TE and
+    pipelines-then-serves (e.g. HAProxy) without a per-probe latency cost."""
+    if clean is None or clean.status is None:
+        return False
+    key = (target.host, target.port, target.tls)
+    if key in _PIPE_CACHE:
+        return _PIPE_CACHE[key]
+    victim = _raw("GET", ctx.path, ctx.host, [], b"")
+    patient = min(cfg.hang_timeout, max(1.5, base_wait * 4))
+    pipes = False
+    for _ in range(3):   # the pipelining/mishandle signal is flaky; try a few times
+        try:
+            with Connection(target, timeout=cfg.hang_timeout, verify=cfg.verify) as c:
+                c.send(poison)
+                c.send(victim)
+                for i in range(5):
+                    r = c.read_response(timeout=(min(1.0, patient) if i == 0
+                                                 else patient))
+                    if r is None or r.status is None:
+                        break
+                    # a clean victim reply in a NON-carrier slot (i>=1) = the victim
+                    # was served its own response -> the smuggle was pipelined.
+                    if (i >= 1 and r.status == clean.status
+                            and r.body == clean.body):
+                        pipes = True
+                        break
+                    # a STICKY front that CLOSES the keep-alive connection mid-
+                    # exchange (before cleanly delivering) is MISHANDLING the
+                    # malformed framing (e.g. HAProxy parses + then drops the conn),
+                    # not cleanly delivering a cross-user desync - a real same-conn
+                    # desync front (e.g. a naive CL proxy) keeps the connection open.
+                    if r.closed:
+                        pipes = True
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+        if pipes:
+            break
+    _PIPE_CACHE[key] = pipes
+    return pipes
+
+
 def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
                       cfg: OracleConfig, match: str | None = None,
                       capture: list | None = None) -> Finding:
@@ -285,6 +341,10 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
     token = ("Z" + ctx.canary).encode()
     poison_method = _frame(token, dangling=True)
     _choke = {400, 408, 411, 413, 414, 421, 431, 500, 501, 502, 503, 504}
+    # Front-level rejection codes: if the smuggled path comes back as one of these
+    # on the SAME connection, the front applied its OWN rule to the request (it was
+    # NOT hidden) and no bypass occurred - the pipelining signature, not a desync.
+    _block = {401, 403, 405, 407, 423, 451}
 
     def judge_pos(poisoned):
         """Did the victim receive some OTHER request's response in place of its own
@@ -298,11 +358,12 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
         if ctrl is not None and ctrl.status is not None and ctrl.body != clean.body:
             cbody = ctrl.body or b""
             if cbody and cbody in poisoned.raw and cbody not in clean.raw:
-                return ("confirmed", "victim received the smuggled path's response")
+                return ("confirmed", "victim received the smuggled path's response",
+                        "ctrl")
             if (poisoned.status == ctrl.status and clean.status is not None
                     and poisoned.status != clean.status):
                 return ("confirmed", f"victim took the smuggled path's status "
-                        f"({clean.status}->{poisoned.status})")
+                        f"({clean.status}->{poisoned.status})", "ctrl")
         # (b) a FOREIGN response: it differs from BOTH the GET / baseline AND the
         # OUTER request's own benign response (POST / etc.), and is not a server-
         # choke/garbage. It is then neither the victim's nor the carrier's expected
@@ -320,7 +381,7 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
             if diff_clean and diff_outer:
                 return ("confirmed", "a FOREIGN response appeared on the socket "
                         "(differs from GET / and from the outer request's own "
-                        "reply) - a smuggled request's response")
+                        "reply) - a smuggled request's response", "foreign")
         return None
 
     def judge_method(poisoned):
@@ -330,7 +391,7 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
         if poisoned.status in (400, 405, 501) and token in poisoned.raw \
                 and token not in clean.raw:
             return ("confirmed", "smuggled prefix corrupted the next request-line "
-                    "(server echoed the token as an invalid method)")
+                    "(server echoed the token as an invalid method)", "method")
         return None
 
     def ev_for(poisoned, how):
@@ -341,13 +402,18 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
 
     last_err = None
     seen = False
+    pipelined = False   # the front parsed the smuggle as a separate request (not hidden)
     # Size the read windows to the target's OWN response time (clean.elapsed), not
     # a fixed cap: a desync response arrives about as fast as a normal one, so a
     # few x RTT confirms a hit while a MISS still fails quickly. (A fixed 0.8s cap
-    # silently missed real desyncs on any target slower than that.)
-    rtt = max(0.15, getattr(clean, "elapsed", 0.2) or 0.2)
-    wait = min(cfg.hang_timeout, max(1.0, 5 * rtt))
-    carrier_wait = min(cfg.hang_timeout, max(0.5, 2 * rtt))
+    # silently missed real desyncs on any target slower than that.) The 5xRTT term
+    # scales to a DISTANT lab unchanged; only the floor is low, so a fast (localhost/
+    # LAN) target is not made to wait ~1s per empty drain slot - that floor was the
+    # dominant cost of the full sweep. For any target slower than ~80ms RTT the
+    # 5xRTT term dominates and this is identical to before.
+    rtt = max(0.02, getattr(clean, "elapsed", 0.2) or 0.2)
+    wait = min(cfg.hang_timeout, max(0.4, 5 * rtt))
+    carrier_wait = min(cfg.hang_timeout, max(0.25, 2 * rtt))
 
     def _drain(c, n=3):
         """Read up to n responses (the smuggled reply may land in the carrier slot
@@ -414,27 +480,93 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
                 if not pvs:
                     continue
                 seen = True
-                # Judge EVERY drained response: the smuggled reply may land in the
-                # carrier slot OR the victim slot (the queue shifts). Confirm on the
-                # first slot that is the smuggled result or carries --match.
-                hit = None
-                for pv in pvs:
+                # Judge EVERY drained response and CATEGORISE each hit - the smuggled
+                # reply may land in the carrier slot, the victim slot, or (on a
+                # connection-locked front) be the only reply. Priorities:
+                #   match  : a --match hit anywhere = REAL content delivered (strongest)
+                #   strong : branch(a) ctrl-match / branch(b) FOREIGN in a non-carrier
+                #            slot / method-prefix corruption = a genuine smuggled reply
+                #   weak   : a front-level BLOCK (403/...) on same-conn, or branch(b)
+                #            FOREIGN on the slot-0 CARRIER when later slots exist (the
+                #            outer request's OWN reply, which varies by body) =
+                #            pipelining / carrier noise, NOT a hidden desync
+                match_hit = None       # (pv, m)
+                strong = None          # (pv, why)
+                saw_weak = False
+
+                def _later(i):
+                    return any(p is not None and p.status is not None
+                               for p in pvs[i + 1:])
+
+                for idx, pv in enumerate(pvs):
                     if pv is None or pv.status is None:
                         continue
                     m = find_match(pv.raw, match) if match else None
+                    if m is not None and match_hit is None:
+                        match_hit = (pv, m)
                     j = judge(pv)
-                    if j or m:
-                        hit = (pv, m, j)
-                        break
-                if hit is None:
-                    continue
-                pv, m, j = hit
+                    if not j:
+                        continue
+                    _conf, _why, _kind = j
+                    # a front-level BLOCK on the same connection = the front applied
+                    # its OWN rule to the (parsed, pipelined) request: no bypass.
+                    # (method-prefix corruption legitimately yields 400/405 - exempt.)
+                    if (how == "same-connection" and pv.status in _block
+                            and _kind != "method"):
+                        saw_weak = True
+                        continue
+                    # slot-0 FOREIGN that is just the outer request's OWN carrier
+                    # reply: same status as the benign outer request AND later slots
+                    # exist (the connection stayed alive, so slot 0 is the carrier,
+                    # not a connection-locked single smuggled reply). SKIP it as noise
+                    # - it is neither evidence of a desync nor of pipelining (the
+                    # carrier legitimately differs from POST / CL:0 by body length).
+                    if (_kind == "foreign" and idx == 0 and outer_clean is not None
+                            and outer_clean.status is not None
+                            and pv.status == outer_clean.status and _later(0)):
+                        continue
+                    if strong is None:
+                        strong = (pv, _why)
+
+                # RESPONSE-COUNT guard (same-connection, no --match): we sent exactly
+                # TWO client requests (poison + victim). A genuine same-connection
+                # desync returns at most two responses (the carrier, and the victim
+                # slot which the smuggle displaces). If the front returns a THIRD
+                # status-bearing response, it PARSED the smuggled request(s) as
+                # separate pipelined requests - the smuggle was not hidden from the
+                # front, so it is pipelining, not a cross-user desync. (A --match hit
+                # = real content delivered, so it still wins.)
+                nresp = sum(1 for p in pvs if p is not None and p.status is not None)
+                if (how == "same-connection" and match_hit is None and nresp >= 3):
+                    strong = None
+                    saw_weak = True
+
+                # If a strong hit survived with only TWO responses (the fast drain
+                # may have MISSED a late third = the victim's own reply), do one
+                # memoised patient check: a front that pipelines serves the victim
+                # clean (late) -> downgrade to pipelining/weak; a real hidden desync
+                # displaces the victim (no clean reply) -> keep the confirmation.
+                if (strong is not None and match_hit is None
+                        and how == "same-connection" and sticky and nresp < 3
+                        and _pipelines_victim(target, ctx, cfg, poison, clean, wait)):
+                    strong = None
+                    saw_weak = True
+
+                if match_hit is None and strong is None:
+                    if saw_weak:
+                        pipelined = True
+                        break   # this probe only pipelines/carrier-noises; stop
+                    continue    # nothing this attempt; retry
+                if match_hit is not None:    # prefer proven delivery
+                    pv, m = match_hit
+                    conf, why = "confirmed", f"--match hit in the smuggled response: {m}"
+                else:
+                    pv, why = strong
+                    m, conf = None, "confirmed"
                 if capture is not None:   # show the confirming exchange
                     capture[:] = [("smuggle (poison)", poison, None),
                                   (f"smuggled response ({smug_path})", victim, pv)]
                 cross = how == "cross-connection"
-                conf, why = (("confirmed", f"--match hit in the smuggled response: {m}")
-                             if m else j)
                 return Finding(
                     probe.name, probe.cls, "vuln", conf,
                     detail=(f"{how.upper()} {probe.cls} desync - {why} ({lbl})."
@@ -448,6 +580,17 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
     if last_err and not seen:
         return Finding(probe.name, probe.cls, "error", "n/a",
                        detail=f"send failed: {last_err}", probe=probe.name)
+    if pipelined:
+        return Finding(
+            probe.name, probe.cls, "suspicious", "possible",
+            detail="the smuggled request was PIPELINED, not hidden: the front "
+                   "parsed it as a separate request and the victim still received "
+                   "its OWN response (a blocked/own-page reply means the front's "
+                   "rules still applied). Not a confirmed cross-user desync - verify "
+                   "by hand, or pass --match if real content was actually delivered",
+            evidence={"victim": _summ(clean), "control": _summ(ctrl),
+                      "mutation": probe.mutation_key},
+            probe=probe.name, mutation_key=probe.mutation_key)
     return Finding(probe.name, probe.cls, "safe", "n/a",
                    detail="no positional pollution: the victim never received the "
                           "smuggled path's response (same- or cross-connection)",
@@ -514,11 +657,11 @@ def _run_info(target: Target, ctx: BuildCtx, probe: Probe,
 
 
 def run_probe(target: Target, ctx: BuildCtx, probe: Probe,
-              cfg: OracleConfig, baseline: float) -> Finding:
+              cfg: OracleConfig, baseline: float, match: str | None = None) -> Finding:
     if probe.kind == "timing":
         return _run_timing(target, ctx, probe, cfg, baseline)
     if probe.kind == "differential":
-        return _run_differential(target, ctx, probe, cfg)
+        return _run_differential(target, ctx, probe, cfg, match=match)
     return _run_info(target, ctx, probe, cfg)
 
 
@@ -537,11 +680,18 @@ def _drain(conn: Connection, n: int, timeout: float) -> list:
 
 def run_sticky_canary(target: Target, ctx: BuildCtx, primary: bytes,
                       cfg: OracleConfig, *, title: str, cls: str = "CVE",
-                      send_victim: bool = True, reads: int = 3) -> Finding:
+                      send_victim: bool = True, reads: int = 3,
+                      control_primary: bytes | None = None) -> Finding:
     """Send `primary` on a sticky socket, drain several responses, and look for
     the canary anywhere in them. Needed when the smuggled request produces its
     own response (e.g. Gunicorn Sec-WebSocket-Key1) so a single victim read
     would misalign with the response stream.
+
+    `control_primary`: a payload WITHOUT this CVE's specific trigger (e.g. the
+    same smuggle minus the Sec-WebSocket-Key1 header). If the canary reflects with
+    BOTH the primary and the control, the reflection is a GENERIC desync of the
+    target, NOT this CVE's mechanism -> not attributed (avoids crediting a
+    gunicorn-specific bug to any CL.TE-desyncing two-hop stack).
     """
     if not supports_sticky(target, ctx, cfg):
         return Finding(title, cls, "info", "n/a",
@@ -550,42 +700,67 @@ def run_sticky_canary(target: Target, ctx: BuildCtx, primary: bytes,
     canary = ctx.canary.encode()
     victim = _raw("GET", ctx.path, ctx.host, [], b"")
     # Baseline so a canary that happens to appear in a normal response (banner,
-    # body, ...) can't produce a false confirmation.
+    # body, ...) can't produce a false confirmation. Time it for an adaptive drain
+    # window: a reflected canary arrives about as fast as a normal reply, so a few
+    # x RTT confirms a hit while a MISS fails fast - no fixed multi-second-per-read
+    # wait (which made this probe the slow part of the sweep). The 5xRTT term still
+    # scales to a distant lab; only the floor is low.
+    rtt = 0.2
     try:
-        clean_raw = send_once(target, victim, timeout=cfg.timeout,
-                              verify=cfg.verify).raw
+        _c = send_once(target, victim, timeout=cfg.timeout, verify=cfg.verify)
+        clean_raw = _c.raw
+        rtt = max(0.02, _c.elapsed or 0.2)
     except Exception:  # noqa: BLE001
         clean_raw = b""
-    # Retry the whole sticky attempt up to 1+retries times: the incomplete-
-    # smuggled-request trick is timing-sensitive, so a single canary hit across
-    # attempts confirms. We send primary, pause briefly so the back-end settles
-    # into waiting for the dangling request, then send the victim that completes
-    # it, then drain the whole stream in one go (draining *between* the sends
-    # would burn the keep-alive window before the victim arrives).
+    drain_to = min(cfg.hang_timeout, max(0.5, 5 * rtt))
     attempts = 1 + max(0, cfg.retries)
-    stalled_any = False
-    last_statuses: list = []
-    last_err = None
-    for _ in range(attempts):
-        try:
-            with Connection(target, timeout=cfg.hang_timeout, verify=cfg.verify) as c:
-                c.send(primary)
-                if send_victim:
-                    time.sleep(0.3)
-                    c.send(victim)
-                resps = _drain(c, reads + 2, cfg.hang_timeout)
-        except Exception as e:  # noqa: BLE001
-            last_err = str(e)
-            continue
-        raw = b"".join(r.raw for r in resps)
-        last_statuses = [r.status for r in resps]
-        if canary in raw and canary not in clean_raw:
-            return Finding(title, cls, "vuln", "confirmed",
-                           detail="smuggled request was processed (canary reflected "
-                                  "in the response stream)",
-                           evidence={"statuses": last_statuses}, needs_sticky=True)
-        if any(r.timed_out for r in resps):
-            stalled_any = True
+
+    def _reflects(prim):
+        """Run the sticky attempts for `prim`; return (reflected, statuses, stalled).
+        Send primary, pause so the back-end settles into waiting for the dangling
+        request, send the victim that completes it, then drain the whole stream."""
+        stalled = False
+        statuses: list = []
+        err = None
+        for _ in range(attempts):
+            try:
+                with Connection(target, timeout=cfg.hang_timeout,
+                                verify=cfg.verify) as c:
+                    c.send(prim)
+                    if send_victim:
+                        time.sleep(0.3)
+                        c.send(victim)
+                    resps = _drain(c, reads + 2, drain_to)
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+                continue
+            raw = b"".join(r.raw for r in resps)
+            statuses = [r.status for r in resps]
+            if canary in raw and canary not in clean_raw:
+                return True, statuses, stalled, err
+            if any(r.timed_out for r in resps):
+                stalled = True
+        return False, statuses, stalled, err
+
+    reflected, last_statuses, stalled_any, last_err = _reflects(primary)
+    if reflected:
+        # Discriminate the CVE's specific mechanism from a generic desync: if the
+        # control (same smuggle WITHOUT the CVE trigger) ALSO reflects the canary,
+        # the target just desyncs generically - do not attribute THIS CVE.
+        if control_primary is not None:
+            ctrl_reflected, _, _, _ = _reflects(control_primary)
+            if ctrl_reflected:
+                return Finding(
+                    title, cls, "safe", "n/a",
+                    detail="canary reflected with AND without the CVE-specific "
+                           "trigger - a generic desync of this stack, not this "
+                           "CVE's mechanism (not attributed)",
+                    evidence={"statuses": last_statuses})
+        return Finding(title, cls, "vuln", "confirmed",
+                       detail="smuggled request was processed (canary reflected "
+                              "in the response stream)",
+                       evidence={"statuses": last_statuses}, needs_sticky=True,
+                       exploited=True)   # a confirmed CVE PoC = demonstrated impact
 
     if last_err and not last_statuses:
         return Finding(title, cls, "error", "n/a",

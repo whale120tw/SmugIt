@@ -55,7 +55,7 @@ def _probe(target, ctx, cfg, baseline):
                        detail="Varnish prefix-matched pseudo-header ':a' as "
                               "':authority' (accepted; a patched build answers "
                               "PROTOCOL_ERROR) -> HTTP/2 desync / cache poisoning",
-                       evidence=ev)
+                       evidence=ev, exploited=True)
     if ok(pfx) and ok(junk):
         return Finding(name, "CVE", "suspicious", "possible",
                        detail="server accepts unknown pseudo-headers in general "

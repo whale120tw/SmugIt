@@ -104,6 +104,13 @@ class CVEPlugin:
     # version_affected(detected_version) -> bool
     version_affected: Callable[[str | None], bool] | None = None
     requires_h2: bool = False
+    # True if this CVE is in the BACK-END (so the visible Server banner is the
+    # vulnerable product itself). Such a probe is banner-gated even for a 'vuln'
+    # result, because a GENERIC two-hop desync can reflect the canary too - we only
+    # credit the CVE when the stack is plausibly that product (banner match) or the
+    # banner is hidden. FRONT CVEs (proxies, whose banner is the backend's) are NOT
+    # gated this way - they stay ungated so a hidden front is still detected.
+    targets_backend: bool = False
 
 
 REGISTRY: list[CVEPlugin] = []
@@ -203,6 +210,13 @@ def run_probe_plugins(target: Target, ctx, cfg, baseline: float,
             # the product. (A real vuln still stands; generic desync noise is
             # already reported by the main engine, not as a named CVE.)
             if f.severity == "suspicious" and not server.has(plugin.product):
+                continue
+            # BACK-END CVEs: the vulnerable product's banner is the one we see, so a
+            # 'vuln' is only credited when the banner matches (or is truly hidden).
+            # A present banner naming a DIFFERENT product means a generic desync
+            # reflected the canary on a non-<product> stack -> drop (cross-FP).
+            if (plugin.targets_backend and f.severity in ("vuln", "suspicious")
+                    and server.banner and not server.has(plugin.product)):
                 continue
             out.append(f)
     return out

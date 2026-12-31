@@ -469,7 +469,7 @@ def _tunnel_finding(title, cls, r, base, smuggle_path, match):
                    f"our HTTP/2 response"
                    + (f"; --match hit: {mhit.group().decode('latin-1','replace')}"
                       if mhit else " (embedded HTTP/1 response)"),
-            evidence={"snippet": snip, "len": len(body)})
+            evidence={"snippet": snip, "len": len(body)}, exploited=bool(mhit))
     return Finding(title, cls, "safe", "n/a",
                    detail="no tunnelled response embedded in our H2 response")
 
@@ -512,7 +512,8 @@ def _h2_desync_finding(title, cls, crafted, follow, base, stable, canary, match,
             detail=f"HTTP/2 {cls} downgrade desync: the follow-up request on the "
                    f"same h2 connection was poisoned ({why})",
             evidence={"crafted": crafted.summary(), "follow": follow.summary(),
-                      "baseline_status": base.status, "canary_ctrl": ctrl_status})
+                      "baseline_status": base.status, "canary_ctrl": ctrl_status},
+            exploited=bool(mhit))   # [VULN] only when --match proved real delivery
     if status_changed or is_choke:  # changed but not to the smuggled result
         return Finding(
             title, cls, "suspicious", "possible",

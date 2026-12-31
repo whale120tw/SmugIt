@@ -1,0 +1,95 @@
+# Clean, ground-truth calibration scenarios built from labproxy + labback.
+# Each is a two-hop stack whose front/back framing disagreement is EXACTLY one
+# attack class, so smugit's verdict can be calibrated against known truth.
+#
+#   8301 CL.TE   front CL  -> back TE(lenient)      genuine CL.TE desync
+#   8302 TE.CL   front TE  -> back CL               genuine TE.CL desync
+#   8303 TE.TE   front TE(substr) -> back TE(exact) obfuscation-ONLY desync (WAF bypass)
+#   8304 CL.0    front CL  -> back ignores body     CL.0 on a static-ish endpoint
+#   8305 SAFE    front strips TE -> back TE         negative control (must be SAFE)
+#   8306 ROUTE   first-request Host routing         conn-state routing
+#   8307 VALID   first-request path validation      conn-state validation bypass
+name: smugit-calib
+
+services:
+  # ---- CL.TE : front frames by Content-Length, back honours Transfer-Encoding ----
+  back-clte:
+    build: ./labback
+    environment: { POLICY: te_substr, NAME: back-clte, SECRET: "FLAG_CLTE_9b1c" }
+    expose: ["9000"]
+  front-clte:
+    build: ./labproxy
+    environment: { FRONT_FRAME: cl, BACKEND_HOST: back-clte }
+    ports: ["8301:80"]
+    depends_on: [back-clte]
+
+  # ---- TE.CL : front honours Transfer-Encoding, back frames by Content-Length ----
+  back-tecl:
+    build: ./labback
+    environment: { POLICY: cl, NAME: back-tecl, SECRET: "FLAG_TECL_3d7e" }
+    expose: ["9000"]
+  front-tecl:
+    build: ./labproxy
+    environment: { FRONT_FRAME: te_substr, BACKEND_HOST: back-tecl }
+    ports: ["8302:80"]
+    depends_on: [back-tecl]
+
+  # ---- TE.TE (WAF bypass): front substring-matches chunked, back exact-matches ----
+  # plain `chunked` -> both treat as TE (NO desync); obfuscated `xchunked` etc.
+  # -> front TE / back CL = desync. This is the WAF-bypass obfuscation-only case.
+  back-waf:
+    build: ./labback
+    environment: { POLICY: te_exact, NAME: back-waf, SECRET: "FLAG_WAF_a4f2",
+                   ADMIN_ONLY_FROM_FE: "0" }
+    expose: ["9000"]
+  front-waf:
+    build: ./labproxy
+    environment: { FRONT_FRAME: te_substr, WAF_BLOCK: "/admin", BACKEND_HOST: back-waf }
+    ports: ["8303:80"]
+    depends_on: [back-waf]
+
+  # ---- CL.0 : back-end ignores the request body on a static-ish endpoint ----
+  back-cl0:
+    build: ./labback
+    environment: { POLICY: cl, NAME: back-cl0, CL0_PATHS: "/,/static,/favicon.ico",
+                   SECRET: "FLAG_CL0_7e22" }
+    expose: ["9000"]
+  front-cl0:
+    build: ./labproxy
+    environment: { FRONT_FRAME: cl, BACKEND_HOST: back-cl0 }
+    ports: ["8304:80"]
+    depends_on: [back-cl0]
+
+  # ---- SAFE control: a normalizing front strips Transfer-Encoding ----
+  back-safe:
+    build: ./labback
+    environment: { POLICY: te_substr, NAME: back-safe }
+    expose: ["9000"]
+  front-safe:
+    build: ./labproxy
+    environment: { FRONT_FRAME: cl, STRIP_TE: "1", BACKEND_HOST: back-safe }
+    ports: ["8305:80"]
+    depends_on: [back-safe]
+
+  # ---- conn-state: first-request Host routing ----
+  back-route:
+    build: ./labback
+    environment: { POLICY: cl, NAME: back-route, SECRET: "FLAG_ROUTE_5a10" }
+    expose: ["9000"]
+  front-route:
+    build: ./labproxy
+    environment: { FRONT_FRAME: cl, CONN_MODE: route_first,
+                   ALLOW_HOST: "127.0.0.1:8306", BACKEND_HOST: back-route }
+    ports: ["8306:80"]
+    depends_on: [back-route]
+
+  # ---- conn-state: first-request path validation (/admin) ----
+  back-valid:
+    build: ./labback
+    environment: { POLICY: cl, NAME: back-valid, SECRET: "FLAG_VALID_c3b8" }
+    expose: ["9000"]
+  front-valid:
+    build: ./labproxy
+    environment: { FRONT_FRAME: cl, CONN_MODE: validate_first, BACKEND_HOST: back-valid }
+    ports: ["8307:80"]
+    depends_on: [back-valid]

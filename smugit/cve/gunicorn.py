@@ -35,6 +35,11 @@ register(CVEPlugin(
     references=[GREN],
     needs_sticky=True,
     probe=_ws_key1_probe,
+    targets_backend=True,   # gunicorn is the BACK-END: its banner, when visible,
+    #                         gates attribution (a generic two-hop desync can also
+    #                         reflect the canary, so only credit this bug when the
+    #                         stack is plausibly gunicorn-backed or the banner is
+    #                         hidden). FRONT CVEs cannot be gated this way.
     version_affected=lambda v: lt(v, "20.1.0"),
 ))
 

@@ -1,0 +1,61 @@
+# H2 downgrade, reveal-rewrite, and real-Apache calibration scenarios.
+#   8311 H2.*  cleartext h2c front that downgrades to HTTP/1 WITHOUT revalidating
+#             length/TE/CRLF -> H2.CL / H2.TE / H2.CRLF true positives
+#   8312 H2 SAFE  hardened downgrade front (negative control)
+#   8321 reveal-rewrite: CL.TE front that INJECTS X-Forwarded-* -> back /reflect
+name: smugit-calib2
+
+services:
+  back-h2:
+    build: ./labback
+    environment: { POLICY: te_substr, NAME: back-h2, SECRET: "FLAG_H2_6c1d" }
+    expose: ["9000"]
+  front-h2:
+    build: ./labh2front
+    environment: { DOWNGRADE: "trust_cl,fwd_te,raw_value", BACKEND_HOST: back-h2 }
+    ports: ["8311:80"]
+    depends_on: [back-h2]
+
+  back-h2safe:
+    build: ./labback
+    environment: { POLICY: te_substr, NAME: back-h2safe, SECRET: "FLAG_H2SAFE" }
+    expose: ["9000"]
+  front-h2safe:
+    build: ./labh2front
+    environment: { SAFE: "1", BACKEND_HOST: back-h2safe }
+    ports: ["8312:80"]
+    depends_on: [back-h2safe]
+
+  # reveal-rewrite: front injects front-only headers; back /reflect echoes the body.
+  back-reveal:
+    build: ./labback
+    environment: { POLICY: te_substr, NAME: back-reveal, SECRET: "FLAG_REVEAL" }
+    expose: ["9000"]
+  front-reveal:
+    build: ./labproxy
+    environment:
+      FRONT_FRAME: cl
+      BACKEND_HOST: back-reveal
+      INJECT_HEADERS: "X-Forwarded-For: 10.9.9.9,X-Secret-Internal: topsecret-xyz"
+    ports: ["8321:80"]
+    depends_on: [back-reveal]
+
+  # raw-frame H2 front (no content-length enforcement) -> TRUE H2.CL positive
+  back-h2raw:
+    build: ./labback
+    environment: { POLICY: te_substr, NAME: back-h2raw, SECRET: "FLAG_H2RAW_8f3a" }
+    expose: ["9000"]
+  front-h2raw:
+    build: ./labh2raw
+    environment: { BACKEND_HOST: back-h2raw }
+    ports: ["8313:80"]
+    depends_on: [back-h2raw]
+
+  back-apache:
+    build: ./labback
+    environment: { POLICY: cl, NAME: back-apache, SECRET: "FLAG_APACHE_split" }
+    expose: ["9000"]
+  front-apache:
+    build: ./apache
+    ports: ["8331:80"]
+    depends_on: [back-apache]

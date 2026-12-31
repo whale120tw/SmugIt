@@ -173,6 +173,11 @@ class Connection:
         self.alpn = alpn or ["http/1.1"]
         self.sock: socket.socket | None = None
         self.negotiated_alpn: str | None = None
+        # Bytes already received that belong to the NEXT response on this socket.
+        # read_response reads EXACTLY one framed response and stashes the remainder
+        # here, so a pipelined/queued response is not swallowed into the previous
+        # one's body (which otherwise caused trailing-response false positives).
+        self._buf: bytes = b""
 
     # -- lifecycle -------------------------------------------------------- #
     def connect(self) -> "Connection":
@@ -218,9 +223,10 @@ class Connection:
             raise TransportError("socket not connected")
         self.sock.sendall(data)
 
-    def _recv_until(self, terminator: bytes, deadline: float) -> tuple[bytes, bool, bool]:
+    def _recv_until(self, terminator: bytes, deadline: float,
+                    prebuf: bytes = b"") -> tuple[bytes, bool, bool]:
         """Read until `terminator` appears. Returns (data, timed_out, closed)."""
-        buf = bytearray()
+        buf = bytearray(prebuf)
         while terminator not in buf:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -272,7 +278,10 @@ class Connection:
         t0 = time.monotonic()
         deadline = t0 + (timeout if timeout is not None else self.timeout)
 
-        head, timed_out, closed = self._recv_until(b"\r\n\r\n", deadline)
+        # Seed from any bytes already buffered from a prior over-read (the next
+        # pipelined/queued response), then clear the stash.
+        prebuf, self._buf = self._buf, b""
+        head, timed_out, closed = self._recv_until(b"\r\n\r\n", deadline, prebuf)
         if b"\r\n\r\n" not in head:
             return Response(
                 status=None, reason="", headers=[], body=b"", raw=head,
@@ -306,21 +315,30 @@ class Connection:
             return None
 
         body = b""
+        leftover = b""
         te = (hv("transfer-encoding") or "").lower()
         cl = hv("content-length")
         if status is not None and (status < 200 or status in (204, 304)):
             body = b""
+            leftover = rest  # 1xx/204/304 have no body; rest is the next response
         elif "chunked" in te:
-            body, timed_out, closed = self._read_chunked(rest, deadline)
+            body, leftover, timed_out, closed = self._read_chunked(rest, deadline)
         elif cl is not None and cl.strip().isdigit():
-            full, timed_out, closed = self._recv_n(int(cl), rest, deadline)
-            body = full
+            n = int(cl)
+            if len(rest) >= n:
+                # the body (and possibly the NEXT response) already arrived in one
+                # read: take EXACTLY n bytes, stash the remainder for the next read.
+                body, leftover = rest[:n], rest[n:]
+            else:
+                full, timed_out, closed = self._recv_n(n, rest, deadline)
+                body, leftover = full[:n], full[n:]
         elif (hv("connection") or "").lower() == "close":
             body, timed_out, closed = self._recv_until_close(rest, deadline)
         else:
             # No framing info: grab whatever is buffered without blocking long.
             body = rest
 
+        self._buf = leftover
         raw = header_blob + b"\r\n\r\n" + body
         return Response(
             status=status, reason=reason, headers=headers, body=body, raw=raw,
@@ -328,6 +346,8 @@ class Connection:
         )
 
     def _read_chunked(self, prebuf: bytes, deadline: float):
+        """Return (body, leftover, timed_out, closed). `leftover` is any bytes after
+        the terminating 0-chunk (+ trailers) - the start of the NEXT response."""
         buf = bytearray(prebuf)
         out = bytearray()
         while True:
@@ -335,7 +355,7 @@ class Connection:
             while b"\r\n" not in buf:
                 more, to, closed = self._recv_n(len(buf) + 1, bytes(buf), deadline)
                 if to or closed:
-                    return bytes(out), to, closed
+                    return bytes(out), b"", to, closed
                 buf = bytearray(more)
             line, _, buf = bytes(buf).partition(b"\r\n")
             buf = bytearray(buf)
@@ -343,15 +363,28 @@ class Connection:
             try:
                 size = int(size_token, 16)
             except ValueError:
-                return bytes(out), False, False
+                return bytes(out), bytes(buf), False, False
             if size == 0:
-                return bytes(out), False, False
+                # consume the trailer section up to and including the terminating
+                # blank line, then whatever remains is the next response.
+                while True:
+                    while b"\r\n" not in buf:
+                        more, to, closed = self._recv_n(len(buf) + 1, bytes(buf),
+                                                        deadline)
+                        if to or closed:
+                            return bytes(out), bytes(buf), to, closed
+                        buf = bytearray(more)
+                    tline, _, rem = bytes(buf).partition(b"\r\n")
+                    buf = bytearray(rem)
+                    if tline == b"":  # blank line ends the chunked message
+                        break
+                return bytes(out), bytes(buf), False, False
             need = size + 2  # data + CRLF
             while len(buf) < need:
                 more, to, closed = self._recv_n(need, bytes(buf), deadline)
                 buf = bytearray(more)
                 if to or closed:
-                    return bytes(out), to, closed
+                    return bytes(out), b"", to, closed
             out += buf[:size]
             buf = buf[need:]
 

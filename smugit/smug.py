@@ -321,7 +321,8 @@ def _exec_h2(target, ctx, technique, cfg, canary, match=None):
         f = Finding(f"{technique} smuggle", technique, "vuln", "confirmed",
                     detail=f"HTTP/2 downgrade delivered the smuggled request - "
                            f"--match hit: {matched}",
-                    evidence={"match": matched, "follow": foll.summary()})
+                    evidence={"match": matched, "follow": foll.summary()},
+                    exploited=True)
     elif delivered:
         f = Finding(f"{technique} smuggle", technique, "vuln", "likely",
                     detail=f"follow-up over the same h2 connection changed "

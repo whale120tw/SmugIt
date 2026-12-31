@@ -126,7 +126,8 @@ def run_test(opts: Options, progress=None, on_finding=None) -> RunResult:
         # poison each other's back-end connection state). workers defaults to 1;
         # >1 is opt-in and unsafe - kept only for non-interfering probe sets.
         with ThreadPoolExecutor(max_workers=opts.workers) as ex:
-            futs = [ex.submit(run_probe, target, ctx, p, cfg, baseline)
+            futs = [ex.submit(run_probe, target, ctx, p, cfg, baseline,
+                              opts.match)
                     for p in h1_probes]
             for fut in as_completed(futs):      # surface results as they finish
                 emit(fut.result())
@@ -156,7 +157,7 @@ def run_test(opts: Options, progress=None, on_finding=None) -> RunResult:
         # queued by a previous probe (the residual-poisoning false positive).
         for p in h1_probes:
             _flush()
-            emit(run_probe(target, ctx, p, cfg, baseline))
+            emit(run_probe(target, ctx, p, cfg, baseline, match=opts.match))
 
     # (The standalone G1 early-read probes were removed: the differential reports a
     # definitive VULN/SAFE via positional confirmation, so a separate 'suspicious
