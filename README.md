@@ -1,6 +1,7 @@
 # SmugIt
 
 - **Detect & Exploit Request Smuggling Easier!**
+- *With more exploits and techniques*
 - [@whale120tw](https://github.com/whale120tw)
 
 SmugIt is a CLI tool for finding **HTTP desync** and, where it can be proven,
