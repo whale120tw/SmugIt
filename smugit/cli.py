@@ -157,8 +157,9 @@ def _parse_body(s: str | None) -> bytes:
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("-t", "--target", required=True,
                    help="outer/front request target (url or host[:port])")
-    p.add_argument("-x", "--smuggle", required=True,
-                   help="smuggled/back request (path or url)")
+    p.add_argument("-x", "--smuggle", default=None,
+                   help="smuggled/back request (path or url). Required for `smug`; "
+                        "OPTIONAL for `test` - omit it to probe a random path")
     p.add_argument("--tm", default="POST", help="outer request method (default POST)")
     p.add_argument("--th", action="append", type=_parse_header, default=[],
                    metavar="'Name: Value'", help="outer request header (repeatable)")
@@ -207,6 +208,11 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("-v", "--verbose", action="store_true", help="show evidence")
     p.add_argument("--show-safe", action="store_true", help="list safe/negative results too")
     p.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p.add_argument("--record", metavar="DIR",
+                   help="write the COMPLETE wire log (every request sent + every "
+                        "response received, raw bytes verbatim) into DIR, for "
+                        "after-the-fact review of any verdict. Creates "
+                        "DIR/transcript.http and DIR/index.jsonl")
     p.add_argument("--no-banner", action="store_true",
                    help="suppress the startup banner (or set SMUGIT_NO_BANNER=1)")
 
@@ -242,6 +248,7 @@ def _opts(a: argparse.Namespace) -> Options:
         conn_state=getattr(a, "conn_state", False),
         deep=getattr(a, "deep", False),
         stop_on_success=getattr(a, "stop_on_success", False),
+        record=getattr(a, "record", None),
     )
 
 
@@ -403,7 +410,37 @@ def main(argv: list[str] | None = None) -> int:
     if err is not None:
         print(f"smugit: error: {err}", file=sys.stderr)
         return 2
+    # -x is required for `smug` (it fires one specific smuggled request), but
+    # OPTIONAL for `test`: with no -x, test smoke-probes a RANDOM path - its
+    # distinctive (likely-404) response is exactly what the positional oracle
+    # looks for in the victim slot, so a random path is a fine default probe.
+    if getattr(args, "smuggle", None) is None:
+        if args.cmd == "smug":
+            print("smugit: error: the following argument is required for `smug`: "
+                  "-x/--smuggle (the request to smuggle)", file=sys.stderr)
+            return 2
+        args.smuggle = "/smugit-" + secrets.token_hex(4)
+        print(f"[*] no -x given; test mode is probing a random path: "
+              f"{args.smuggle}", file=sys.stderr)
     opts = _opts(args)
+
+    # --record: install the complete-wire recorder BEFORE anything sends a packet
+    # (fingerprint/baseline/sticky all do), and make sure it is flushed + its path
+    # announced even if a branch returns early or the user hits Ctrl-C.
+    if getattr(args, "record", None):
+        import atexit
+        from . import core as _core
+        from .record import Recorder
+        _rec = Recorder(opts.record, target=opts.target, cmd=args.cmd)
+        _core.set_recorder(_rec)
+        print(f"[*] recording the complete wire log to {_rec.transcript_path} "
+              f"(+ index.jsonl)", file=sys.stderr)
+
+        def _finish_record() -> None:
+            _rec.close()
+            _core.set_recorder(None)
+            print(f"[+] wire log written to {_rec.transcript_path}", file=sys.stderr)
+        atexit.register(_finish_record)
 
     def progress(name: str) -> None:
         if args.verbose:

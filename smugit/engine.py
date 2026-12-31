@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from . import fingerprint as fp
 from . import h2smuggle
 from .advanced import build_advanced_probes
-from .core import Target
+from .core import Target, rec_mark
 from .oracle import (OracleConfig, early_read as oracle_early_read,
                      measure_baseline, run_probe, supports_sticky)
 from .results import Finding
@@ -55,6 +55,7 @@ class Options:
     conn_state: bool = False      # connection-state probes (first-request routing/validation)
     deep: bool = False            # also sweep chunk-size / line-ending mutations
     stop_on_success: bool = False  # smug: stop the sweep at the first match (default: test all)
+    record: str | None = None     # dir to dump the complete wire log (every req/resp)
 
 
 @dataclass
@@ -96,6 +97,7 @@ def run_test(opts: Options, progress=None, on_finding=None) -> RunResult:
     ctx = _ctx(target, opts)
     cfg = _config(opts)
 
+    rec_mark(f"== RUN: test {target} (level {opts.level}) ==")
     server = fp.identify_server(target, cfg)
     baseline = measure_baseline(target, ctx, cfg)
 
@@ -165,6 +167,7 @@ def run_test(opts: Options, progress=None, on_finding=None) -> RunResult:
 
     h2_ok = h2smuggle.h2_available()
     if not opts.no_h2 and (opts.only is None or any(c.startswith("H2") for c in opts.only)):
+        rec_mark("== SECTION: HTTP/2 downgrade probes ==")
         if progress:
             progress("HTTP/2 probes")
         smug_path = ctx.smuggle_path if ctx.smuggle_path not in (None, "/") else "/admin"
@@ -175,6 +178,7 @@ def run_test(opts: Options, progress=None, on_finding=None) -> RunResult:
             n += 1
 
     if opts.cve and opts.level >= 3:
+        rec_mark("== SECTION: CVE attribution + probes ==")
         if progress:
             progress("CVE attribution + probes")
         for f in fp.attribute_mutations(findings, server):
@@ -183,6 +187,7 @@ def run_test(opts: Options, progress=None, on_finding=None) -> RunResult:
                                       opts.level, h2_ok):
             emit(f)
 
+    rec_mark(f"== RUN COMPLETE: {len(findings)} finding(s), {n} probe(s) ==")
     findings.sort(key=lambda f: (-f.rank, f.cls))
     return RunResult(target=target, level=opts.level, server=server,
                      findings=findings, probes_run=n)

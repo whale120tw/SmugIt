@@ -77,7 +77,7 @@ smugit --version
 | Connection‑state / first‑request routing | `test`, `--conn-state` | ⚠️ |
 | CVE attribution + active PoCs (Apache / gunicorn / varnish / …) | `test --level 3`, `smug` | ⚠️ |
 | **Exploit:** force‑admin / victim coercion | `smug --coerce` | ✅ |
-| **Exploit:** reflected‑XSS / header injection delivery | `smug --inject-header/--inject-content` | ⚠️ |
+| **Exploit:** reflected‑XSS / header injection delivery | `smug --inject-header/--inject-content` | ✅ |
 | **Exploit:** request capture (steal another user's request) | `smug --listen` | ⚠️ |
 | **Exploit:** reveal front‑end‑injected headers | `smug --reveal-rewrite` | ⚠️ |
 
@@ -86,23 +86,28 @@ Notes:
 - Besides **`DESN`**, pay attention to **`SUSP`** too — it's *suggestive, not
   proof* (e.g. a stalled/oddly‑handled follow‑up), and on a real target it's
   often a desync worth confirming by hand.
-- **Recommended for most targets: `--level 3 --workers 1`.** Level 3 runs the
-  full matrix (obfuscation sweep + CL.CL/CL.0/0.CL + H2 + CVE); **`--workers 1`
-  is important** — concurrent probes poison each other's connection state and
-  cause false negatives (it is the default, but be explicit).
+- **Recommended for most targets: `--level 3 --workers 1`, and specify an output
+  file with `-o`.** Level 3 runs the full matrix (obfuscation sweep +
+  CL.CL/CL.0/0.CL + H2 + CVE); **`--workers 1` is important** — concurrent probes
+  poison each other's connection state and cause false negatives (it is the
+  default, but be explicit). It is recommended to use `--level 3` and to specify
+  an output file with `-o` so the complete raw conversation is saved for
+  after‑the‑fact review.
 
 ---
 
 ## Usage
 
 ```
-smugit test -t <url> -x <smuggled>  [options]     # detection matrix (DESN/VULN/SUSP)
+smugit test -t <url> [-x <smuggled>] [options]    # detection matrix (DESN/VULN/SUSP)
 smugit smug -t <url> -x <smuggled>  [options]     # fire one technique, show the RAW response
 smugit smug --list-techniques                     # list classes (-T) and obfuscations (--te)
 ```
 
 `-t` = the request you send (front‑end target). `-x` = the request you want to
 smuggle (path **and** Host come from this, e.g. `-x http://localhost/admin`).
+`-x` is **required for `smug`**, but **optional for `test`** — omit it and `test`
+probes a random path (a quick "is anything desyncing here?" smoke test).
 
 Common options:
 

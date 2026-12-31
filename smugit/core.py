@@ -8,6 +8,7 @@ and talk to a raw socket (optionally TLS-wrapped).
 """
 from __future__ import annotations
 
+import itertools
 import re
 import select
 import socket
@@ -17,6 +18,31 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 _match_cache: dict[str, "re.Pattern[bytes]"] = {}
+
+# --------------------------------------------------------------------------- #
+# Optional wire recorder (see record.py). Off by default: every send/recv hook
+# below short-circuits on a single `is None` check, so a normal run pays nothing.
+# Purely additive — the recorder never influences detection.
+# --------------------------------------------------------------------------- #
+_RECORDER = None
+_cid_counter = itertools.count(1)
+
+
+def set_recorder(rec) -> None:
+    """Install (or clear, with None) the process-wide wire recorder."""
+    global _RECORDER
+    _RECORDER = rec
+
+
+def rec_mark(text: str) -> None:
+    """Annotate the wire log (probe / verdict / section boundary). No-op when no
+    recorder is installed; never raises into the caller."""
+    rec = _RECORDER
+    if rec is not None:
+        try:
+            rec.mark(text)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def find_match(raw: bytes, pattern: str | None) -> str | None:
@@ -173,6 +199,7 @@ class Connection:
         self.alpn = alpn or ["http/1.1"]
         self.sock: socket.socket | None = None
         self.negotiated_alpn: str | None = None
+        self.cid = next(_cid_counter)  # wire-recorder connection id (cosmetic when off)
         # Bytes already received that belong to the NEXT response on this socket.
         # read_response reads EXACTLY one framed response and stashes the remainder
         # here, so a pipelined/queued response is not swallowed into the previous
@@ -222,6 +249,22 @@ class Connection:
         if self.sock is None:
             raise TransportError("socket not connected")
         self.sock.sendall(data)
+        rec = _RECORDER
+        if rec is not None:
+            try:
+                rec.on_send(self.cid, data)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _rec_recv(self, resp: "Response") -> "Response":
+        """Record a received response (if recording) and return it unchanged."""
+        rec = _RECORDER
+        if rec is not None:
+            try:
+                rec.on_recv(self.cid, resp)
+            except Exception:  # noqa: BLE001
+                pass
+        return resp
 
     def _recv_until(self, terminator: bytes, deadline: float,
                     prebuf: bytes = b"") -> tuple[bytes, bool, bool]:
@@ -283,10 +326,10 @@ class Connection:
         prebuf, self._buf = self._buf, b""
         head, timed_out, closed = self._recv_until(b"\r\n\r\n", deadline, prebuf)
         if b"\r\n\r\n" not in head:
-            return Response(
+            return self._rec_recv(Response(
                 status=None, reason="", headers=[], body=b"", raw=head,
                 elapsed=time.monotonic() - t0, timed_out=timed_out, closed=closed,
-            )
+            ))
 
         header_blob, _, rest = head.partition(b"\r\n\r\n")
         lines = header_blob.split(b"\r\n")
@@ -340,10 +383,10 @@ class Connection:
 
         self._buf = leftover
         raw = header_blob + b"\r\n\r\n" + body
-        return Response(
+        return self._rec_recv(Response(
             status=status, reason=reason, headers=headers, body=body, raw=raw,
             elapsed=time.monotonic() - t0, timed_out=timed_out, closed=closed,
-        )
+        ))
 
     def _read_chunked(self, prebuf: bytes, deadline: float):
         """Return (body, leftover, timed_out, closed). `leftover` is any bytes after

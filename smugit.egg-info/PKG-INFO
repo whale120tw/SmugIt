@@ -15,6 +15,7 @@ Requires-Dist: hpack>=4.0.0
 # SmugIt
 
 - **Detect & Exploit Request Smuggling Easier!**
+- *With more exploits and techniques*
 - [@whale120tw](https://github.com/whale120tw)
 
 SmugIt is a CLI tool for finding **HTTP desync** and, where it can be proven,
@@ -31,6 +32,10 @@ thing** 😉:
 
 A desync is a prerequisite, not automatically an exploitable vulnerability.
 SmugIt reports the two separately so you don't over‑claim.
+
+*Why another one?* The existing automated request‑smuggling tools each come with
+their own environment headaches and/or support too few techniques — so I built
+my own.
 
 > ⚠️ **Development stage — unstable.** Verdicts can be flaky (especially HTTP/2),
 > framing/heuristics are still being calibrated, and output may change. Treat

@@ -14,7 +14,7 @@ from __future__ import annotations
 import statistics
 import time
 
-from .core import CRLF, Connection, Target, find_match, send_once
+from .core import CRLF, Connection, Target, find_match, rec_mark, send_once
 from .mutations import TE_MUTATIONS
 from .results import Finding
 from .techniques import BuildCtx, Probe, _raw
@@ -103,6 +103,8 @@ def _valid_chunked_control(ctx: BuildCtx) -> bytes:
 
 def _run_timing(target: Target, ctx: BuildCtx, probe: Probe,
                 cfg: OracleConfig, baseline: float) -> Finding:
+    rec_mark(f"PROBE {probe.cls} [{probe.mutation_key or 'plain'}] timing "
+             f"name={probe.name!r}")
     elapsed_seen: list[float] = []
     err = None
 
@@ -239,6 +241,15 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
     quick_detect). `match`: an extra success regex to hunt in the follow-up
     (for the smug/exploit path). `capture`: if a list, the confirming (or last)
     attempt's (label, request_bytes, response) tuples are appended for display."""
+    rec_mark(f"PROBE {probe.cls} [{probe.mutation_key or 'plain'}] differential "
+             f"name={probe.name!r}")
+
+    def _done(f: Finding) -> Finding:
+        """Annotate the wire log with this probe's verdict (no-op when not
+        recording), then return the finding unchanged."""
+        rec_mark(f"  -> {f.cls} {f.severity}/{f.confidence}: {f.detail[:240]}")
+        return f
+
     victim = probe.victim if probe.victim is not None else _raw("GET", ctx.path, ctx.host, [], b"")
 
     # Connection-locked targets (no keep-alive, e.g. HTTP/2-only fronts) can STILL
@@ -250,10 +261,10 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
         if any(s in err.lower() for s in ("refused", "timed out", "ssl",
                                           "certificate", "name or service",
                                           "unreachable", "reset")):
-            return Finding(
+            return _done(Finding(
                 probe.name, probe.cls, "error", "n/a",
                 detail=f"connection failed: {err}",
-                probe=probe.name, needs_sticky=True, mutation_key=probe.mutation_key)
+                probe=probe.name, needs_sticky=True, mutation_key=probe.mutation_key))
 
     # Two clean baselines + the CONTROL: the direct response of the request we will
     # smuggle. We prefer the user's -x target (its page usually DIFFERS from the
@@ -267,8 +278,9 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
             clean = send_once(target, victim, timeout=cfg.timeout, verify=cfg.verify)
             clean2 = send_once(target, victim, timeout=cfg.timeout, verify=cfg.verify)
         except Exception as e:  # noqa: BLE001
-            return Finding(probe.name, probe.cls, "error", "n/a",
-                           detail=f"baseline victim failed: {e}", probe=probe.name)
+            return _done(Finding(probe.name, probe.cls, "error", "n/a",
+                                 detail=f"baseline victim failed: {e}",
+                                 probe=probe.name))
 
         def _fetch(p):
             try:
@@ -419,7 +431,15 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
         """Read up to n responses (the smuggled reply may land in the carrier slot
         OR the victim slot - judge all of them). Each read uses the full RTT-sized
         window so a slow (distant) lab's response is not missed; it stops at the
-        first slot with no response."""
+        first slot with no response.
+
+        NOTE: deliberately NOT made 'patient across empty slots' like the sticky-
+        canary drain (_drain_until). Here the signal is POSITIONAL, not a specific
+        canary: on a racy/mishandling front (e.g. HAProxy) a late-arriving response
+        is ambiguous (pipelining vs desync), and waiting for it tips the flaky
+        SUSP<->DESN calibration toward a false DESN. The positional path already has
+        its own retries + the _pipelines_victim disambiguator; patience belongs only
+        where we wait for a KNOWN token (the CVE/canary path)."""
         out = []
         for i in range(n):
             try:
@@ -567,7 +587,7 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
                     capture[:] = [("smuggle (poison)", poison, None),
                                   (f"smuggled response ({smug_path})", victim, pv)]
                 cross = how == "cross-connection"
-                return Finding(
+                return _done(Finding(
                     probe.name, probe.cls, "vuln", conf,
                     detail=(f"{how.upper()} {probe.cls} desync - {why} ({lbl})."
                             + (" A request on a SEPARATE connection was polluted - "
@@ -575,13 +595,13 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
                     evidence=dict(ev_for(pv, f"{how}/{lbl}"), match=m),
                     probe=probe.name, needs_sticky=not cross,
                     mutation_key=probe.mutation_key,
-                    exploited=bool(m))   # [VULN] only when --match proved impact
+                    exploited=bool(m)))   # [VULN] only when --match proved impact
 
     if last_err and not seen:
-        return Finding(probe.name, probe.cls, "error", "n/a",
-                       detail=f"send failed: {last_err}", probe=probe.name)
+        return _done(Finding(probe.name, probe.cls, "error", "n/a",
+                             detail=f"send failed: {last_err}", probe=probe.name))
     if pipelined:
-        return Finding(
+        return _done(Finding(
             probe.name, probe.cls, "suspicious", "possible",
             detail="the smuggled request was PIPELINED, not hidden: the front "
                    "parsed it as a separate request and the victim still received "
@@ -590,12 +610,13 @@ def _run_differential(target: Target, ctx: BuildCtx, probe: Probe,
                    "by hand, or pass --match if real content was actually delivered",
             evidence={"victim": _summ(clean), "control": _summ(ctrl),
                       "mutation": probe.mutation_key},
-            probe=probe.name, mutation_key=probe.mutation_key)
-    return Finding(probe.name, probe.cls, "safe", "n/a",
-                   detail="no positional pollution: the victim never received the "
-                          "smuggled path's response (same- or cross-connection)",
-                   evidence={"victim": _summ(clean), "control": _summ(ctrl)},
-                   probe=probe.name, mutation_key=probe.mutation_key)
+            probe=probe.name, mutation_key=probe.mutation_key))
+    return _done(Finding(probe.name, probe.cls, "safe", "n/a",
+                         detail="no positional pollution: the victim never received "
+                                "the smuggled path's response (same- or "
+                                "cross-connection)",
+                         evidence={"victim": _summ(clean), "control": _summ(ctrl)},
+                         probe=probe.name, mutation_key=probe.mutation_key))
 
 
 def early_read(target: Target, ctx: BuildCtx, cfg: OracleConfig,
@@ -637,6 +658,7 @@ def early_read(target: Target, ctx: BuildCtx, cfg: OracleConfig,
 
 def _run_info(target: Target, ctx: BuildCtx, probe: Probe,
               cfg: OracleConfig) -> Finding:
+    rec_mark(f"PROBE {probe.cls} info name={probe.name!r}")
     try:
         with Connection(target, timeout=cfg.timeout, verify=cfg.verify) as c:
             c.send(probe.primary)
@@ -678,6 +700,46 @@ def _drain(conn: Connection, n: int, timeout: float) -> list:
     return outs
 
 
+def _drain_until(conn: Connection, n: int, per_read: float, total: float,
+                 stop_pred=None) -> list:
+    """Drain up to `n` responses, PATIENTLY, for a possibly-desynced stream.
+
+    Lesson learned from latent / remote targets (not just the fast local lab): a
+    desync that HOLDS the connection delivers the smuggled or leaked response LATE
+    - often after an immediate, unrelated reply and a quiet gap. A naive drain that
+    bails at the first empty slot therefore MISSES the delivery and mislabels a real
+    desync as a 'suspicious stall' that never progresses. We instead keep reading
+    across quiet gaps until one of: `stop_pred(outs)` is satisfied (e.g. the canary
+    arrived - we stop AT ONCE, so a fast target is exactly as quick as before); the
+    peer closes; `n` slots are read; or the total time budget (<= hang_timeout) is
+    spent. Each read waits `per_read`, clamped to the remaining budget. A fast
+    target that answers immediately never spends the budget, so this adds latency
+    ONLY when something is genuinely being held - which is exactly when we must
+    wait. Nothing about detection logic changes - only how long we are willing to
+    listen before concluding."""
+    import time as _t
+    outs: list = []
+    got = 0  # count only STATUS-bearing responses toward `n`; empty slots are just
+    #          waiting for a late delivery and must not exhaust the budget early.
+    deadline = _t.monotonic() + max(0.0, total)
+    while got < max(1, n):
+        remaining = deadline - _t.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            r = conn.read_response(timeout=min(per_read, remaining))
+        except Exception:  # noqa: BLE001
+            break
+        outs.append(r)
+        if stop_pred is not None and stop_pred(outs):
+            break
+        if r.closed:
+            break
+        if r.status is not None:
+            got += 1
+    return outs
+
+
 def run_sticky_canary(target: Target, ctx: BuildCtx, primary: bytes,
                       cfg: OracleConfig, *, title: str, cls: str = "CVE",
                       send_victim: bool = True, reads: int = 3,
@@ -693,6 +755,7 @@ def run_sticky_canary(target: Target, ctx: BuildCtx, primary: bytes,
     target, NOT this CVE's mechanism -> not attributed (avoids crediting a
     gunicorn-specific bug to any CL.TE-desyncing two-hop stack).
     """
+    rec_mark(f"CVE {title} ({cls})")
     if not supports_sticky(target, ctx, cfg):
         return Finding(title, cls, "info", "n/a",
                        detail="target does not reuse connections - N/A",
@@ -713,15 +776,29 @@ def run_sticky_canary(target: Target, ctx: BuildCtx, primary: bytes,
     except Exception:  # noqa: BLE001
         clean_raw = b""
     drain_to = min(cfg.hang_timeout, max(0.5, 5 * rtt))
+    # Patience budget for a HELD delivery: a desync back-end often serves the
+    # smuggled reply a round-trip or two after the victim completes it. Scales to a
+    # distant target (10xRTT) and is capped at --hang-timeout; a fast target never
+    # spends it (we stop the instant the canary arrives). This is what turns the
+    # remote 'suspicious stall' into a confirmed reflection without slowing the
+    # local lab (where the canary is already there on the first read).
+    patient = min(cfg.hang_timeout, max(3.0, 0.5 * cfg.hang_timeout, 12 * rtt))
     attempts = 1 + max(0, cfg.retries)
 
     def _reflects(prim):
         """Run the sticky attempts for `prim`; return (reflected, statuses, stalled).
         Send primary, pause so the back-end settles into waiting for the dangling
-        request, send the victim that completes it, then drain the whole stream."""
+        request, send the victim that completes it, then drain the whole stream -
+        PATIENTLY, because a held desync delivers the smuggled reply late (see
+        _drain_until). We stop the instant the canary shows up."""
         stalled = False
         statuses: list = []
         err = None
+
+        def _hit(outs):
+            raw = b"".join(x.raw for x in outs)
+            return canary in raw and canary not in clean_raw
+
         for _ in range(attempts):
             try:
                 with Connection(target, timeout=cfg.hang_timeout,
@@ -730,16 +807,23 @@ def run_sticky_canary(target: Target, ctx: BuildCtx, primary: bytes,
                     if send_victim:
                         time.sleep(0.3)
                         c.send(victim)
-                    resps = _drain(c, reads + 2, drain_to)
+                    resps = _drain_until(c, reads + 2, drain_to, patient, _hit)
             except Exception as e:  # noqa: BLE001
                 err = str(e)
                 continue
-            raw = b"".join(r.raw for r in resps)
             statuses = [r.status for r in resps]
-            if canary in raw and canary not in clean_raw:
+            if _hit(resps):
                 return True, statuses, stalled, err
-            if any(r.timed_out for r in resps):
+            got_real = any(r.status is not None for r in resps)
+            if not got_real:
+                # nothing came back AT ALL within the patient budget: a genuine
+                # stall (the back-end is holding and never delivered). Worth a retry
+                # - the hold/pipelining race is timing-flaky.
                 stalled = True
+            else:
+                # the target DID respond (just not with the canary): it is not this
+                # bug - retrying cannot make a canary appear, so stop wasting attempts.
+                break
         return False, statuses, stalled, err
 
     reflected, last_statuses, stalled_any, last_err = _reflects(primary)
